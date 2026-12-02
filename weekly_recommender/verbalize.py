@@ -98,9 +98,9 @@ AGG_WORDS = {">=": "at least {n}", "<=": "at most {n}", "=": "exactly {n}",
 VAR = re.compile(r"^[A-Z]\w*$")
 ARITH = re.compile(r"^([A-Z]\w*)\s*([+-])\s*(\d+)$")
 LIT = re.compile(r"^(not\s+)?(-)?([a-z_]\w*)(?:\((.*)\))?$")
-CMP = re.compile(r"^(.+?)\s*(!=|<=|>=|=|<|>)\s*(.+)$")
-AGG_BRACE = re.compile(r"^\{\s*(.+?)\s*:\s*(.+?)\s*\}\s*(!=|<=|>=|=|<|>)\s*(\d+)$")
-AGG_COUNT = re.compile(r"^(\d+)\s*(!=|<=|>=|=|<|>)\s*#count\s*\{\s*(.+?)\s*:\s*(.+?)\s*\}$")
+CMP = re.compile(r"^(.+?)\s*(!=|<=|>=|==|=|<|>)\s*(.+)$")
+AGG_BRACE = re.compile(r"^\{\s*(.+?)\s*:\s*(.+?)\s*\}\s*(!=|<=|>=|==|=|<|>)\s*(\d+)$")
+AGG_COUNT = re.compile(r"^(\d+)\s*(!=|<=|>=|==|=|<|>)\s*#count\s*\{\s*(.+?)\s*:\s*(.+?)\s*\}$")
 
 
 def split_top(s, sep=","):
@@ -122,6 +122,11 @@ def split_top(s, sep=","):
     return out
 
 
+def normalise_op(op):
+    """clingo accepts both "=" and "==" for equality."""
+    return "=" if op == "==" else op
+
+
 def parse_literal(text):
     text = text.strip()
     m = AGG_BRACE.match(text)
@@ -132,12 +137,12 @@ def parse_literal(text):
                         if c["kind"] == "atom" and c["pred"] in GUARDS), "X")
         cond = [c for c in cond if not is_guard(c)]
         return dict(kind="agg", var=counted, conds=[elem] + cond,
-                    op=m.group(3), n=m.group(4), naf=False)
+                    op=normalise_op(m.group(3)), n=m.group(4), naf=False)
     m = AGG_COUNT.match(text)
     if m:
         return dict(kind="agg", var=m.group(3),
                     conds=[parse_literal(c) for c in split_top(m.group(4))],
-                    op=m.group(2), n=m.group(1), naf=False)
+                    op=normalise_op(m.group(2)), n=m.group(1), naf=False)
     m = LIT.match(text)
     if m:
         args = split_top(m.group(4)) if m.group(4) else []
@@ -145,7 +150,8 @@ def parse_literal(text):
                     pred=m.group(3), args=args)
     m = CMP.match(text)
     if m:
-        return dict(kind="cmp", a=m.group(1), op=m.group(2), b=m.group(3), naf=False)
+        return dict(kind="cmp", a=m.group(1), op=normalise_op(m.group(2)), b=m.group(3),
+                    naf=False)
     raise ValueError(f"cannot parse literal: {text!r}")
 
 
