@@ -922,8 +922,21 @@ class App:
             if fact in facts:
                 self._offer_fact_removal(layout, category, fact)
                 return
-        if symbol.name == "dailyaction":
+
+        # Not entered as a fact: if a rule derives it, explain it the same way
+        # as the goal above, so the explanation can be followed down.
+        explanation = self.engine.explain_atom(symbol)
+        if explanation is not None:
+            layout.muted("This is a direct result of the knowledge base:")
+            layout.muted("Click on one of the options to remove it from the knowledge base.")
+            self._show_rule_explanation(layout, explanation)
+        elif symbol.name == "dailyaction" and symbol.positive:
             self._offer_new_fact(layout, "action", fact)
+        elif self.engine.is_definition(symbol):
+            layout.label(
+                f"\"{verbalize_atom(symbol)}\" is part of the app's built-in vocabulary, "
+                "so it can't be changed here."
+            )
         else:
             layout.muted("This is a direct result of the knowledge base.")
 

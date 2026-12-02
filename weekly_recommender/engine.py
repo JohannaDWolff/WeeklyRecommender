@@ -13,7 +13,7 @@ from typing import NamedTuple
 import clingo
 
 import domain
-from verbalize import describe_atom, describe_rule, verbalize_atom, verbalize_preference
+from verbalize import GUARDS, describe_atom, describe_rule, verbalize_atom, verbalize_preference
 from solver import (
     AnswerSet,
     parse_preferences,
@@ -327,6 +327,29 @@ def _by_day(pair: tuple[clingo.Symbol, clingo.Symbol]) -> tuple[int, str]:
     return (arguments[0].number if has_day else 0), str(pair[0])
 
 
+_VARIABLE = re.compile(r"^[A-Z]\w*$")
+_VARIABLE_ANYWHERE = re.compile(r"\b[A-Z]\w*\b")
+
+
+def _match_head(head: str, symbol: clingo.Symbol) -> dict[str, clingo.Symbol] | None:
+    """The variable values that make the rule head `head` equal `symbol`, or
+    None if it can't (another predicate or sign, a different constant, or an
+    argument that is an expression like `D+1`)."""
+    if head.strip().startswith("-") == symbol.positive:
+        return None
+    name, args = _predicate_args(head)
+    if name != symbol.name or len(args) != len(symbol.arguments):
+        return None
+    bindings: dict[str, clingo.Symbol] = {}
+    for arg, value in zip(args, symbol.arguments):
+        if _VARIABLE.match(arg):
+            if bindings.setdefault(arg, value) != value:
+                return None
+        elif arg != str(value):
+            return None
+    return bindings
+
+
 def _substitute_variable(text: str, variable: str, value: str) -> str:
     return re.sub(rf"\b{variable}\b", value, text)
 
@@ -580,6 +603,74 @@ class RecommenderEngine:
             return Explanation(fact=fact, rule=rule, prerequisites=prerequisites)
 
         return None
+
+    def explain_atom(self, symbol: clingo.Symbol) -> Explanation | None:
+        """Like `explain_goal`, for any atom: the hard rule that derives
+        `symbol` from the current situation (the knowledge base plus the
+        context defaults) and that rule's prerequisites - the body atoms,
+        without sort checks and comparisons - e.g. `achieves(exercising,
+        swimming)` from `achieves(exercising,A) :- exerciseactivity(A)`.
+        None if no rule derives it (an entered fact, a default or a
+        definition)."""
+        base = self.context_solution or self.knowledge_solution
+        if base is None:
+            return None
+        definitions = render_statements(
+            domain.CONTEXT_DEFINITIONS + domain.GOAL_DEFINITIONS + domain.ACTION_DEFINITIONS
+        )
+        for rule in self.hard_rules:
+            head, body = rule
+            bindings = _match_head(head, symbol) if head.strip() else None
+            if bindings is None:
+                continue
+            for variable, value in bindings.items():
+                body = _substitute_variable(body, variable, str(value))
+
+            # Whatever the head leaves open is found by asking clingo which
+            # values make the body true in the current situation.
+            free = list(dict.fromkeys(_VARIABLE_ANYWHERE.findall(body)))
+            marker = f"__bind({','.join(free)})" if free else "__bind"
+            try:
+                answers = solve(
+                    definitions,
+                    base.as_program() + f"{marker} :- {body}. ",
+                    logger=lambda _code, _message: None,
+                )
+            except RuntimeError:
+                continue
+            found = sorted(
+                (s for a in answers for s in a.matching("__bind")), key=str
+            )
+            if not found:
+                continue
+            for variable, value in zip(free, found[0].arguments):
+                body = _substitute_variable(body, variable, str(value))
+
+            prerequisites = []
+            for term in split_body(body):
+                try:
+                    prerequisite = clingo.parse_term(term)
+                except RuntimeError:
+                    continue  # a comparison, `not ...`, ...
+                if (
+                    prerequisite.type == clingo.SymbolType.Function
+                    and prerequisite.name not in GUARDS
+                ):
+                    prerequisites.append(prerequisite)
+            return Explanation(fact=symbol, rule=rule, prerequisites=prerequisites)
+        return None
+
+    @staticmethod
+    def is_definition(symbol: clingo.Symbol) -> bool:
+        """Whether `symbol` is one of the fixed vocabulary facts of
+        domain.py, such as `exerciseactivity(swimming)`."""
+        values = _SORT_VALUES.get(symbol.name)
+        return (
+            symbol.positive
+            and values is not None
+            and len(symbol.arguments) == 1
+            and str(symbol.arguments[0]) in values
+        )
 
     def describe_rule_variables(
         self, rule: tuple[str, str], grounded: clingo.Symbol
