@@ -246,12 +246,49 @@ def cap(s):
     return s[0].upper() + s[1:]
 
 
+# ------------------------------------------------------- special rule shapes
+# predicate -> noun, for the "no repeats on neighbouring days" rules
+NEIGHBOUR_NOUNS = {"dailyaction": "activity", "dailygoal": "goal"}
+ABS_DIFF = re.compile(r"^\|\s*([A-Z]\w*)\s*-\s*([A-Z]\w*)\s*\|$")
+
+
+def render_neighbour_rule(hl, shown):
+    """A dedicated sentence for rules of the shape
+    `-p(E,V) :- p(D,V), daynumber(E), |D-E| = 1.`, given the parsed head and
+    the body without sort guards; None for any other rule."""
+    if hl is None or len(shown) != 2:
+        return None
+    noun = NEIGHBOUR_NOUNS.get(hl.get("pred"))
+    atom = next((l for l in shown if l["kind"] == "atom"), None)
+    cmp = next((l for l in shown if l["kind"] == "cmp"), None)
+    if not (noun and atom and cmp and hl["neg"]):
+        return None
+    if atom["neg"] or atom["naf"] or atom["pred"] != hl["pred"]:
+        return None
+    diff = ABS_DIFF.match(cmp["a"])
+    if not (diff and cmp["op"] == "=" and cmp["b"] == "1"):
+        return None
+    if len(hl["args"]) != 2 or len(atom["args"]) != 2:
+        return None
+    (other_day, value), (day, body_value) = hl["args"], atom["args"]
+    if value != body_value or not all(VAR.match(x) for x in (day, other_day, value)):
+        return None
+    if day == other_day or set(diff.groups()) != {day, other_day}:
+        return None
+    return (f"If the {noun} on day {day} is {value} then {value} cannot be "
+            f"the {noun} on a day neighbouring {day}.")
+
+
 # --------------------------------------------------------------------- API
 def verbalize_rule(head, body="", kind=None):
     hl = parse_literal(head) if head.strip() else None
     bl = [parse_literal(x) for x in split_top(body)] if body.strip() else []
     vt = infer_types(([hl] if hl else []) + bl)
     shown = [l for l in bl if not is_guard(l)]
+    if kind in (None, "knowledge"):
+        sentence = render_neighbour_rule(hl, shown)
+        if sentence:
+            return sentence
     conds = [render_literal(l, vt) if not l["naf"]
              else f"it cannot be shown that {render_literal(l, vt)}" for l in shown]
     if kind is None:

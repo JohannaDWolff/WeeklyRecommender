@@ -77,8 +77,7 @@ CONTEXT_KNOWLEDGE = [
 
 GOAL_KNOWLEDGE = [
     ("-dailygoal(D,G)", "daynumber(D), goal(G), dailygoal(D,F), G != F"),
-    ("-dailygoal(D+1,G)", "dailygoal(D,G)"),
-    ("-dailygoal(D-1,G)", "dailygoal(D,G)"),
+    ("-dailygoal(E,G)", "dailygoal(D,G), daynumber(E), |D-E| = 1"),
     ("-dailygoal(D,chores)", "dailyenergylevel(D,low)"),
     ("-dailygoal(D,exercising)", "dailyenergylevel(D,low)"),
     ("-dailygoal(D,resting)", "dailyenergylevel(D,high)"),
@@ -94,8 +93,7 @@ GOAL_KNOWLEDGE = [
 ACTION_KNOWLEDGE = [
     ("-dailyaction(D,A)", "daynumber(D), choreactivity(A), dailyaction(C,A), C != D"),
     ("-dailyaction(D,A)", "daynumber(D), activity(A), dailyaction(D,B), A != B"),
-    ("-dailyaction(D+1,A)", "dailyaction(D,A)"),
-    ("-dailyaction(D-1,A)", "dailyaction(D,A)"),
+    ("-dailyaction(E,A)", "dailyaction(D,A), daynumber(E), |D-E| = 1"),
     ("-dailyaction(D,pubquiz)", "dailyenergylevel(D,low)"),
     ("-dailyaction(D,karaoke)", "dailyenergylevel(D,low)"),
     ("-dailyaction(D,dinnerwithfriend)", "dailyfriendavailable(D,false), daynumber(D)"),
