@@ -13,6 +13,7 @@ from typing import NamedTuple
 import clingo
 
 import domain
+from verbalize import describe_atom, describe_rule, verbalize_atom, verbalize_preference
 from solver import (
     AnswerSet,
     parse_preferences,
@@ -58,7 +59,20 @@ class RemovableRule(NamedTuple):
     rule: tuple[str, str]
 
 
-ConflictOption = ProposedFact | RemovableFact | RemovableRule
+class ProposedRule(NamedTuple):
+    """The hard rule the user just tried to add (the typed text, so it can
+    be retried). Like `ProposedFact`, offered as a "don't add it" resolution
+    option - it was never actually stored, so nothing needs removing."""
+
+    prerequisites: str
+    consequence: str
+
+    @property
+    def rule(self) -> tuple[str, str]:
+        return self.consequence, self.prerequisites
+
+
+ConflictOption = ProposedFact | ProposedRule | RemovableFact | RemovableRule
 
 
 class PreferenceExplanation(NamedTuple):
@@ -82,7 +96,12 @@ class EngineState(NamedTuple):
     context_facts: list[str]
     goal_facts: list[str]
     action_facts: list[str]
-    hard_rules: list[tuple[str, str]]
+    context_knowledge: list[tuple[str, str]]
+    goal_knowledge: list[tuple[str, str]]
+    action_knowledge: list[tuple[str, str]]
+    context_defaults: list[tuple[str, str]]
+    goal_defaults: list[tuple[str, str]]
+    action_defaults: list[tuple[str, str]]
     context_preferences: list[str]
     goal_preferences: list[str]
     action_preferences: list[str]
@@ -118,8 +137,18 @@ class Inconsistent(Exception):
         self.report = report
 
 
+class InvalidRule(Exception):
+    """Raised by `add_rule` when the entered text isn't a usable clingo rule
+    (empty prerequisites, a syntax error, an unsafe variable, ...)."""
+
+
 def _negate(fact: str) -> str:
     return fact[1:] if fact.startswith("-") else f"-{fact}"
+
+
+def _describe_facts(facts) -> str:
+    """Facts as a quoted, comma-separated English list, for messages."""
+    return ", ".join(f"\"{describe_atom(fact)}\"" for fact in facts)
 
 
 def replacement_fact(old_fact: str, new_value: str) -> str:
@@ -131,6 +160,17 @@ def replacement_fact(old_fact: str, new_value: str) -> str:
 
 
 _NEG_PREFIX = "neg__"
+
+# A classical-negation `-` directly before an atom - not a minus sign in
+# arithmetic like `D-1`, which follows a word character and precedes a
+# digit or variable rather than a lowercase predicate name.
+_NEGATED_ATOM = re.compile(r"(?<![\w)])-(?=[a-z])")
+
+
+def _rename_negated(text: str) -> str:
+    """Rewrite every classically negated atom `-p(...)` in `text` as
+    `neg__p(...)` - see `RecommenderEngine._rewrite_diagnostic`."""
+    return _NEGATED_ATOM.sub(_NEG_PREFIX, text)
 
 
 def split_body(body: str) -> list[str]:
@@ -167,6 +207,84 @@ _PREDICATE_FACTS = {
 }
 
 
+# Which knowledge category a rule belongs in, by its consequence's predicate
+# - see `_rule_category`.
+_PREDICATE_CATEGORIES = {
+    "dailyenergylevel": "context",
+    "dailyweather": "context",
+    "dailyfriendavailable": "context",
+    "dailygoal": "goal",
+    "achieves": "goal",
+    "achieved": "goal",
+    "dailyaction": "action",
+}
+
+_STAGE_ORDER = ["context", "goal", "action"]
+
+
+def _rule_category(head: str, body: str) -> str:
+    """The knowledge list (`context`, `goal` or `action`) a user-entered
+    rule is filed under: its consequence's category if that's a known
+    predicate, otherwise the latest stage any prerequisite refers to, and
+    `action` if nothing matches. Every hard rule is in scope for every
+    solving stage anyway, so this only decides where the rule is kept."""
+    if head:
+        category = _PREDICATE_CATEGORIES.get(_predicate_args(head)[0])
+        if category is not None:
+            return category
+    body_categories = {
+        _PREDICATE_CATEGORIES.get(_predicate_args(term.removeprefix("not "))[0])
+        for term in split_body(body)
+    }
+    for category in reversed(_STAGE_ORDER):
+        if category in body_categories:
+            return category
+    return "action"
+
+
+def _normalise_rule(prerequisites: str, consequence: str) -> tuple[str, str]:
+    """The (head, body) of a rule typed into the GUI, without surrounding
+    whitespace or a trailing `.`."""
+    body = prerequisites.strip().rstrip(".").strip()
+    head = consequence.strip().rstrip(".").strip()
+    if not body:
+        raise InvalidRule("Please enter at least one prerequisite.")
+    return head, body
+
+
+def _is_default_rule(head: str, body: str) -> bool:
+    """Whether `head :- body` is a default rule: one that only applies when
+    the opposite of its consequence isn't known, i.e. `not -<head>` (or
+    `not <atom>` for a negated head `-<atom>`) is among its prerequisites."""
+    expected = re.sub(r"\s", "", _negate(head))
+    return any(
+        term.startswith("not ") and re.sub(r"\s", "", term[4:]) == expected
+        for term in split_body(body)
+    )
+
+
+def _solve_checked(background: str, program: str) -> list[AnswerSet]:
+    """`solve`, but a clingo error (syntax error, unsafe variable, ...) in
+    a rule the user typed is raised as `InvalidRule` carrying clingo's own
+    explanation."""
+    messages: list[str] = []
+    try:
+        return solve(background, program, logger=lambda _code, message: messages.append(message))
+    except RuntimeError as error:
+        # clingo prefixes each message with a `<block>:line:col:` location
+        # into the combined program text, which is meaningless to the user
+        # - keep only what follows.
+        details = " ".join(
+            re.sub(r"(?m)^\s*<block>:[\d:-]+:\s*", "", message)
+            .replace("[#inc_base];", "")
+            .replace("\n", " ")
+            .strip()
+            for message in messages
+            if "error" in message
+        ) or str(error)
+        raise InvalidRule(f"That isn't a valid clingo rule: {details}") from error
+
+
 def _parse_sort(definition: str) -> tuple[str, list[str]]:
     """A sort definition like `"weather(good;bad)"` -> `("weather", ["good", "bad"])`."""
     name, _, rest = definition.partition("(")
@@ -201,6 +319,14 @@ def _predicate_args(term: str) -> tuple[str, list[str]]:
     return name.strip(), (split_body(rest.rstrip(")")) if rest else [])
 
 
+def _by_day(pair: tuple[clingo.Symbol, clingo.Symbol]) -> tuple[int, str]:
+    """Sort key for a clashing (positive, negative) pair: by the day it is
+    about (atoms without one first), then by its text."""
+    arguments = pair[0].arguments
+    has_day = bool(arguments) and arguments[0].type == clingo.SymbolType.Number
+    return (arguments[0].number if has_day else 0), str(pair[0])
+
+
 def _substitute_variable(text: str, variable: str, value: str) -> str:
     return re.sub(rf"\b{variable}\b", value, text)
 
@@ -210,12 +336,29 @@ class RecommenderEngine:
     context_facts: list[str] = field(default_factory=lambda: list(domain.DEFAULT_CONTEXT_FACTS))
     goal_facts: list[str] = field(default_factory=lambda: list(domain.DEFAULT_GOAL_FACTS))
     action_facts: list[str] = field(default_factory=lambda: list(domain.DEFAULT_ACTION_FACTS))
-    # All non-default ("hard") rules, mutable so any of them can be removed
-    # as a conflict-resolution option - not just the goal ones, as before.
-    hard_rules: list[tuple[str, str]] = field(
-        default_factory=lambda: list(
-            domain.CONTEXT_KNOWLEDGE + domain.GOAL_KNOWLEDGE + domain.ACTION_KNOWLEDGE
-        )
+    # The non-default ("hard") rules, mutable so any of them can be removed
+    # as a conflict-resolution option, and new ones added from the GUI's
+    # "Edit Rules" screen - see `add_rule`.
+    context_knowledge: list[tuple[str, str]] = field(
+        default_factory=lambda: list(domain.CONTEXT_KNOWLEDGE)
+    )
+    goal_knowledge: list[tuple[str, str]] = field(
+        default_factory=lambda: list(domain.GOAL_KNOWLEDGE)
+    )
+    action_knowledge: list[tuple[str, str]] = field(
+        default_factory=lambda: list(domain.ACTION_KNOWLEDGE)
+    )
+    # The default (soft) rules and integrity constraints applied in each
+    # solving stage, mutable so new ones can be added from the GUI too -
+    # see `add_default`.
+    context_defaults: list[tuple[str, str]] = field(
+        default_factory=lambda: list(domain.CONTEXT_DEFAULTS)
+    )
+    goal_defaults: list[tuple[str, str]] = field(
+        default_factory=lambda: list(domain.GOAL_DEFAULTS)
+    )
+    action_defaults: list[tuple[str, str]] = field(
+        default_factory=lambda: list(domain.ACTION_DEFAULTS)
     )
     context_preferences: list[str] = field(
         default_factory=lambda: list(domain.CONTEXT_PREFERENCES)
@@ -233,6 +376,11 @@ class RecommenderEngine:
     goal_answer_sets: list[AnswerSet] = field(default_factory=list, init=False)
     action_answer_sets: list[AnswerSet] = field(default_factory=list, init=False)
 
+    @property
+    def hard_rules(self) -> list[tuple[str, str]]:
+        """All hard rules, regardless of category."""
+        return self.context_knowledge + self.goal_knowledge + self.action_knowledge
+
     # -- Snapshot/restore, for the GUI's back button to undo mutations -----
 
     def snapshot(self) -> EngineState:
@@ -240,7 +388,12 @@ class RecommenderEngine:
             context_facts=list(self.context_facts),
             goal_facts=list(self.goal_facts),
             action_facts=list(self.action_facts),
-            hard_rules=list(self.hard_rules),
+            context_knowledge=list(self.context_knowledge),
+            goal_knowledge=list(self.goal_knowledge),
+            action_knowledge=list(self.action_knowledge),
+            context_defaults=list(self.context_defaults),
+            goal_defaults=list(self.goal_defaults),
+            action_defaults=list(self.action_defaults),
             context_preferences=list(self.context_preferences),
             goal_preferences=list(self.goal_preferences),
             action_preferences=list(self.action_preferences),
@@ -257,7 +410,12 @@ class RecommenderEngine:
         self.context_facts = list(state.context_facts)
         self.goal_facts = list(state.goal_facts)
         self.action_facts = list(state.action_facts)
-        self.hard_rules = list(state.hard_rules)
+        self.context_knowledge = list(state.context_knowledge)
+        self.goal_knowledge = list(state.goal_knowledge)
+        self.action_knowledge = list(state.action_knowledge)
+        self.context_defaults = list(state.context_defaults)
+        self.goal_defaults = list(state.goal_defaults)
+        self.action_defaults = list(state.action_defaults)
         self.context_preferences = list(state.context_preferences)
         self.goal_preferences = list(state.goal_preferences)
         self.action_preferences = list(state.action_preferences)
@@ -309,7 +467,7 @@ class RecommenderEngine:
 
         context_sets = solve(
             self._hard_rules_text() + self.knowledge_solution.as_program(),
-            render_rules(domain.CONTEXT_DEFAULTS) + "#defined dailyaction/2. ",
+            render_rules(self.context_defaults) + "#defined dailyaction/2. ",
         )
         if not context_sets:
             raise Inconsistent("No consistent context defaults.")
@@ -318,7 +476,7 @@ class RecommenderEngine:
 
         goal_sets = solve(
             self._hard_rules_text() + self.context_solution.as_program(),
-            render_rules(domain.GOAL_DEFAULTS) + "#defined dailyaction/2. ",
+            render_rules(self.goal_defaults) + "#defined dailyaction/2. ",
         )
         if not goal_sets:
             raise Inconsistent("No consistent goal defaults.")
@@ -327,7 +485,7 @@ class RecommenderEngine:
 
         action_sets = solve(
             self._hard_rules_text() + self.goal_solution.as_program(),
-            render_rules(domain.ACTION_DEFAULTS) + render_rules(domain.OUTPUT_FORMATTING_RULES),
+            render_rules(self.action_defaults) + render_rules(domain.OUTPUT_FORMATTING_RULES),
         )
         if not action_sets:
             raise Inconsistent("No consistent action defaults.")
@@ -495,7 +653,170 @@ class RecommenderEngine:
         return None
 
     def remove_rule(self, rule: tuple[str, str]) -> None:
-        self.hard_rules.remove(rule)
+        for category in _STAGE_ORDER:
+            rules = getattr(self, f"{category}_knowledge")
+            if rule in rules:
+                rules.remove(rule)
+                return
+        raise ValueError(f"unknown rule: {rule!r}")
+
+    def remove_default(self, rule: tuple[str, str]) -> None:
+        for category in _STAGE_ORDER:
+            rules = getattr(self, f"{category}_defaults")
+            if rule in rules:
+                rules.remove(rule)
+                return
+        raise ValueError(f"unknown default rule: {rule!r}")
+
+    def add_rule(self, prerequisites: str, consequence: str) -> str:
+        """Add the hard rule `consequence :- prerequisites.`, after checking
+        it's valid clingo and doesn't make the knowledge base contradictory.
+        An empty consequence makes it an integrity constraint. Returns the
+        category (see `_rule_category`) it was filed under."""
+        rule = head, body = _normalise_rule(prerequisites, consequence)
+        results = _solve_checked(
+            self._hard_rules_text() + render_rules([rule]), self._knowledge_base_program()
+        )
+        category = _rule_category(head, body)
+        if not results:
+            # Temporarily add the rule so the diagnostics (which read
+            # `hard_rules`) can see it, then put everything back.
+            before = self.snapshot()
+            getattr(self, f"{category}_knowledge").append(rule)
+            proposed = ProposedRule(prerequisites=body, consequence=head)
+            current_facts = {
+                "context": list(self.context_facts),
+                "goal": list(self.goal_facts),
+                "action": list(self.action_facts),
+            }
+            try:
+                report = self._report_rule_vs_rule(proposed, rule, current_facts)
+                if report is None:
+                    report = self._report_deep_conflict(
+                        proposed, current_facts, self._knowledge_base_program()
+                    )
+            finally:
+                self.restore(before)
+            raise Inconsistent(report.message, report)
+
+        getattr(self, f"{category}_knowledge").append(rule)
+        return category
+
+    # -- Explaining a rejected hard rule by the existing rules it opposes ----
+
+    def _report_rule_vs_rule(
+        self,
+        proposed: ProposedRule,
+        rule: tuple[str, str],
+        trial_facts: dict[str, list[str]],
+    ) -> ConflictReport | None:
+        """Explain a new hard rule (`rule`, already appended to the rule
+        lists) by the existing rules whose consequence is the negation of
+        its own and whose prerequisites hold together with its own in the
+        current situation (`_prerequisites_hold_now`) - those derive `p` and
+        `-p` for the same atom. Returns None if there is no such rule, so the
+        caller falls back to `_report_deep_conflict`."""
+        head, _ = rule
+        if not head:
+            return None
+        name, args = _predicate_args(head)
+        negative = head.startswith("-")
+
+        opposing = []
+        for other in self.hard_rules:
+            if other is rule or not other[0]:
+                continue
+            other_name, other_args = _predicate_args(other[0])
+            if (
+                other_name == name
+                and len(other_args) == len(args)
+                and other[0].startswith("-") != negative
+                and self._prerequisites_hold_now(rule, other)
+            ):
+                opposing.append(other)
+        if not opposing:
+            return None
+
+        options: list[ConflictOption] = [proposed]
+        lines = []
+        for other in opposing:
+            lines.append(
+                f"The new rule \"{describe_rule(rule)}\" conflicts with the existing rule "
+                f"\"{describe_rule(other)}\": they draw opposite conclusions, and their "
+                "prerequisites both hold in the current situation."
+            )
+            options.append(RemovableRule(other))
+        options.extend(self._find_conflicting_facts(None, trial_facts))
+        return ConflictReport(message="\n".join(lines), options=list(dict.fromkeys(options)))
+
+    def _prerequisites_hold_now(
+        self, new_rule: tuple[str, str], old_rule: tuple[str, str]
+    ) -> bool:
+        """Whether the bodies of two rules with opposite consequences both
+        hold, for the same ground consequence, in the current situation: the
+        current facts and what the existing hard rules derive from them
+        (without `new_rule`, which would clash by construction). Values only
+        assumed by default rules don't count. The old rule's variables are
+        renamed apart and its head arguments equated with the new rule's. A
+        rule clingo can't make sense of counts as not holding, so it is
+        never blamed."""
+        new_head, new_body = new_rule
+        old_head, old_body = old_rule
+        _, new_args = _predicate_args(new_head)
+        _, old_args = _predicate_args(old_head)
+
+        def rename(text: str) -> str:
+            return re.sub(r"\b([A-Z][A-Za-z0-9]*)\b", r"\1_2", text)
+
+        equalities = [f"{a} == {rename(b)}" for a, b in zip(new_args, old_args)]
+        overlap = ", ".join([new_body, rename(old_body), *equalities])
+
+        others = [r for r in self.hard_rules if r is not new_rule]
+        program = (
+            render_statements(
+                domain.CONTEXT_DEFINITIONS + domain.GOAL_DEFINITIONS + domain.ACTION_DEFINITIONS
+            )
+            + render_rules(others)
+            + self._knowledge_base_program()
+            + f"prerequisites_overlap :- {overlap}. :- not prerequisites_overlap. "
+        )
+        # One answer set is enough to show that both bodies hold.
+        try:
+            control = clingo.Control(["1"], logger=lambda _code, _message: None)
+            control.add("base", [], program)
+            control.ground([("base", [])])
+            return bool(control.solve().satisfiable)
+        except RuntimeError:
+            return False
+
+    def add_default(self, prerequisites: str, consequence: str) -> str:
+        """Add the soft (default) rule `consequence :- prerequisites.` to the
+        defaults of the stage its consequence belongs to (see
+        `_rule_category`), after checking it really is a default rule (see
+        `_is_default_rule`), that it's valid clingo, and that the pipeline
+        still finds a consistent week with it. Returns the category."""
+        rule = head, body = _normalise_rule(prerequisites, consequence)
+        if not head:
+            raise InvalidRule("A soft rule needs a consequence.")
+        if not _is_default_rule(head, body):
+            raise InvalidRule(
+                "This is a hard rule, not a soft one: a soft (default) rule only "
+                "applies when nothing says otherwise, so its prerequisites must "
+                f"include `not {_negate(head)}`. Add that, or select \"Hard rule\" instead."
+            )
+        # Checked on its own first: the pipeline's solves would only print
+        # clingo's error messages to stderr.
+        _solve_checked(render_rules([rule]), "")
+
+        category = _rule_category(head, body)
+        before = self.snapshot()
+        getattr(self, f"{category}_defaults").append(rule)
+        try:
+            self.run_pipeline()
+        except Inconsistent as error:
+            self.restore(before)
+            raise Inconsistent(f"With this rule there's no consistent week: {error}") from error
+        return category
 
     # -- Explaining a default value that lost to preference ranking --------
 
@@ -535,6 +856,31 @@ class RecommenderEngine:
         solver order - see `PreferenceExplanation.tie`)."""
         getattr(self, f"{category}_preferences").insert(0, fact)
 
+    def add_preference(self, category: str, preference: str) -> None:
+        """Add `preference` (an atom, e.g. `dailygoal(4,exercising)` or
+        `-dailyaction(6,tv)`) as this stage's top priority. Preferences only
+        rank answer sets, so unlike rules they can't make a week
+        inconsistent."""
+        preference = preference.strip()
+        try:
+            clingo.parse_term(preference)
+        except RuntimeError as error:
+            raise InvalidRule(f"`{preference}` is not a valid preference.") from error
+        if preference in getattr(self, f"{category}_preferences"):
+            raise InvalidRule(f"\"{verbalize_preference(preference)}\" is already a preference.")
+        self.prefer(category, preference)
+
+    def remove_preference(self, category: str, preference: str) -> None:
+        getattr(self, f"{category}_preferences").remove(preference)
+
+    def move_preference(self, category: str, preference: str, offset: int) -> None:
+        """Move `preference` `offset` places down the priority list (negative
+        = up), stopping at either end."""
+        preferences = getattr(self, f"{category}_preferences")
+        index = preferences.index(preference)
+        target = max(0, min(len(preferences) - 1, index + offset))
+        preferences.insert(target, preferences.pop(index))
+
     # -- Editing the fact base -------------------------------------------
 
     def remove_fact(self, category: str, fact: str) -> None:
@@ -566,7 +912,7 @@ class RecommenderEngine:
             getattr(self, f"{category}_facts").append(fact)
             return
 
-        report = self._report_deep_conflict(category, fact, trial_facts, program)
+        report = self._report_deep_conflict(ProposedFact(category, fact), trial_facts, program)
         raise Inconsistent(report.message, report)
 
     def _report_direct_conflict(
@@ -590,21 +936,25 @@ class RecommenderEngine:
                 if clingo.parse_term(existing) == negation:
                     options.append(RemovableFact(existing_category, existing))
                     return ConflictReport(
-                        message=f"{fact} contradicts the existing fact {existing}.",
+                        message=(
+                            f"\"{verbalize_atom(fact)}\" contradicts the existing fact "
+                            f"\"{describe_atom(existing)}\"."
+                        ),
                         options=options,
                     )
 
-        culprits = self._find_conflicting_facts(category, fact, trial_facts)
+        culprits = self._find_conflicting_facts((category, fact), trial_facts)
         options.extend(culprits)
-        caused_by = f" Caused by: {', '.join(c.fact for c in culprits)}." if culprits else ""
+        caused_by = (
+            f" Caused by: {_describe_facts(c.fact for c in culprits)}." if culprits else ""
+        )
 
         rule = self._find_rule_for(negation)
         if rule is not None:
             options.append(RemovableRule(rule))
-            head, body = rule
             message = (
-                f"{fact} contradicts the rule `{body} implies {head}`, "
-                f"which already derives {negation}.{caused_by}"
+                f"\"{verbalize_atom(fact)}\" contradicts the rule \"{describe_rule(rule)}\", "
+                f"which already derives that {describe_atom(negation)}.{caused_by}"
             )
             legend = self.describe_rule_variables(rule, negation)
             if legend:
@@ -613,50 +963,85 @@ class RecommenderEngine:
 
         return ConflictReport(
             message=(
-                f"{fact} contradicts {negation}, which already holds "
-                f"in the knowledge base.{caused_by}"
+                f"\"{verbalize_atom(fact)}\" contradicts the fact that "
+                f"{describe_atom(negation)}, which already holds in the knowledge base.{caused_by}"
             ),
             options=list(dict.fromkeys(options)),
         )
 
     def _report_deep_conflict(
-        self, category: str, fact: str, trial_facts: dict[str, list[str]], program: str
+        self,
+        proposed: ProposedFact | ProposedRule,
+        trial_facts: dict[str, list[str]],
+        program: str,
     ) -> ConflictReport:
-        """Explain a contradiction that only appears once `fact` combines
-        with the rest of the knowledge base: which existing fact(s) are (at
-        least partly) responsible (`_find_conflicting_facts`), and which
-        ground atom ends up derived both true and classically false, along
-        with the rule deriving each side (`_find_contradictions` /
-        `_find_rule_for`) - all offered as resolution options, alongside
-        abandoning `fact` itself."""
+        """Explain a contradiction that only appears once `proposed` (a
+        fact, already in `trial_facts`, or a hard rule, already in the rule
+        lists) combines with the rest of the knowledge base: which existing
+        fact(s) are (at least partly) responsible
+        (`_find_conflicting_facts`), and which ground atom ends up derived
+        both true and classically false, along with the rule deriving each
+        side (`_find_contradictions` / `_find_rule_for`) - all offered as
+        resolution options, alongside abandoning `proposed` itself. Only one
+        example is written out for each combination of deriving rules, and
+        marked as an example if it stands for several clashes."""
         lines = []
-        options: list[ConflictOption] = [ProposedFact(category, fact)]
+        options: list[ConflictOption] = [proposed]
 
-        culprits = self._find_conflicting_facts(category, fact, trial_facts)
+        if isinstance(proposed, ProposedFact):
+            subject = f"\"{verbalize_atom(proposed.fact)}\""
+            skip = (proposed.category, proposed.fact)
+        else:
+            subject = f"the rule \"{describe_rule(proposed.rule)}\""
+            skip = None
+
+        culprits = self._find_conflicting_facts(skip, trial_facts)
         if culprits:
             lines.append(
-                f"Adding {fact} conflicts with: {', '.join(f.fact for f in culprits)}."
+                f"Adding {subject} conflicts with: "
+                f"{_describe_facts(f.fact for f in culprits)}."
             )
             options.extend(culprits)
         else:
             lines.append(
-                f"Adding {fact} makes the knowledge base contradictory "
+                f"Adding {subject} makes the knowledge base contradictory "
                 "(the conflict only appears when several existing facts combine)."
             )
 
-        for positive, negative in self._find_contradictions(program):
+        # Clashes between the same two rules are the same underlying
+        # conflict (e.g. on several days), so only the first is written out.
+        # Maps (rule for the positive side, rule for the negative side) to
+        # those clashing pairs; a side is None if no single rule derives it.
+        groups: dict[tuple, list[tuple[clingo.Symbol, clingo.Symbol]]] = {}
+        for pair in sorted(self._find_contradictions(program), key=_by_day):
+            rules = tuple(self._find_rule_for(target, program) for target in pair)
+            groups.setdefault(rules, []).append(pair)
+
+        for rules, pairs in groups.items():
+            positive, negative = pairs[0]
             lines.append("")
-            lines.append(f"Both {positive} and {negative} end up derivable:")
-            for target in (positive, negative):
-                rule = self._find_rule_for(target, program)
+            if len(pairs) > 1:
+                lines.append(
+                    "This is just one example of the underlying conflict: the same "
+                    "rules also clash in other cases."
+                )
+            lines.append(
+                f"Both \"{describe_atom(positive)}\" and \"{describe_atom(negative)}\" "
+                "end up derivable:"
+            )
+            for target, rule in zip((positive, negative), rules):
                 if rule is not None:
                     lines.append(
-                        f"\n{target} from\n    `{rule[1]} implies {rule[0].strip()}`"
+                        f"\n\"{verbalize_atom(target)}\" follows from\n    "
+                        f"\"{describe_rule((rule[0].strip(), rule[1]))}\""
                     )
                     legend = self.describe_rule_variables(rule, target)
                     if legend:
                         lines.append(f"        {legend}")
-                    options.append(RemovableRule(rule))
+                    # The new rule isn't stored: abandoning it is the
+                    # `ProposedRule` option already in the list.
+                    if not (isinstance(proposed, ProposedRule) and rule == proposed.rule):
+                        options.append(RemovableRule(rule))
 
         # De-duplicate while preserving order (the same rule can derive more
         # than one clashing pair).
@@ -666,28 +1051,20 @@ class RecommenderEngine:
     # -- Diagnosing a contradiction: which ground atom clashes, and which --
     # -- rule derives each side of it. ---------------------------------------
     #
-    # The hard-knowledge rules never reference a classically negated atom in
-    # a *body* (only in a head), which is asserted in `_rewrite_diagnostic`
-    # below. That means renaming every negated head (`-p(...)`) to a fresh,
-    # unnegated predicate (`neg__p(...)`) turns them into a plain stratified
-    # Datalog program - no classical negation left to clash - which always
-    # has exactly one answer set, even over facts that are contradictory
-    # under the real rules. This rewrite is only ever used to build a
-    # disposable copy of the rules for one throwaway diagnostic solve; the
-    # live rule set (`self.hard_rules`) is never touched.
+    # Renaming every classically negated atom (`-p(...)`), in heads and
+    # bodies alike, to a fresh, unnegated predicate (`neg__p(...)`) leaves
+    # no classical negation to clash. As long as the hard rules use no
+    # default negation (`not`) - true of the built-in ones, though a rule
+    # the user added via `add_rule` could break this - that's a plain
+    # stratified Datalog program with exactly one answer set, even over
+    # facts that are contradictory under the real rules. This rewrite is
+    # only ever used to build a disposable copy of the rules for one
+    # throwaway diagnostic solve; the live rule lists are never touched.
 
     def _rewrite_diagnostic(self, rules: list[tuple[str, str]]) -> list[tuple[str, str]]:
         rewritten = []
         for head, body in rules:
-            for term in split_body(body):
-                assert not term.startswith("-"), (
-                    "diagnostic rewrite assumes rule bodies never reference a "
-                    f"classically negated atom, but {head!r} has {term!r} in its body"
-                )
-            stripped_head = head.strip()
-            if stripped_head.startswith("-"):
-                head = _NEG_PREFIX + stripped_head[1:]
-            rewritten.append((head, body))
+            rewritten.append((_rename_negated(head), _rename_negated(body)))
         return rewritten
 
     def _diagnostic_hard_rules(self) -> list[tuple[str, str]]:
@@ -744,17 +1121,19 @@ class RecommenderEngine:
         return pairs
 
     def _find_conflicting_facts(
-        self, category: str, fact: str, trial_facts: dict[str, list[str]]
+        self, proposed: tuple[str, str] | None, trial_facts: dict[str, list[str]]
     ) -> list[RemovableFact]:
-        """Facts in `trial_facts` (which already includes `fact` under
-        `category`) that, individually removed, would let `fact` be added
-        without contradiction - i.e. each one is (at least partly)
-        responsible for the conflict."""
+        """Facts in `trial_facts` that, individually removed, would let the
+        proposal be added without contradiction - i.e. each one is (at least
+        partly) responsible for the conflict. `proposed` is the
+        (category, fact) just added to `trial_facts`, which is never itself
+        a candidate; None when the proposal is a rule (already in the rule
+        lists), where every fact is a candidate."""
         hard_rules = self._hard_rules_text()
         culprits = []
         for existing_category, facts in trial_facts.items():
             for existing in facts:
-                if existing_category == category and existing == fact:
+                if proposed == (existing_category, existing):
                     continue
                 trial = {key: list(value) for key, value in trial_facts.items()}
                 trial[existing_category].remove(existing)

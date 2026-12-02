@@ -40,10 +40,10 @@ GOAL_DEFINITIONS = ["goal(socialising;exercising;resting;creativity;chores)"]
 ACTION_DEFINITIONS = [
     "activity(pubquiz;knittingclub;gamenight;karaoke;dinnerwithfriend;swimming;"
     "running;yoga;knittingalone;tv;reading;meditating;painting;journaling;laundry;"
-    "cleankitchen;cleanbathroom;vacuum)",
+    "cleankitchen;cleanbathroom;vacuum;strengthtraining)",
     "socialactivity(pubquiz;knittingclub;gamenight;dinnerwithfriend;karaoke)",
-    "exerciseactivity(swimming;running;yoga)",
-    "restingactivity(yoga;tv;reading;meditating)",
+    "exerciseactivity(swimming;running;yoga;strengthtraining)",
+    "restingactivity(tv;reading;meditating)",
     "creativeactivity(knittingalone;painting;journaling)",
     "choreactivity(laundry;cleankitchen;cleanbathroom;vacuum)",
 ]
@@ -77,8 +77,7 @@ CONTEXT_KNOWLEDGE = [
 
 GOAL_KNOWLEDGE = [
     ("-dailygoal(D,G)", "daynumber(D), goal(G), dailygoal(D,F), G != F"),
-    ("-dailygoal(D+1,G)", "dailygoal(D,G)"),
-    ("-dailygoal(D-1,G)", "dailygoal(D,G)"),
+    ("-dailygoal(E,G)", "dailygoal(D,G), daynumber(E), |D-E| = 1"),
     ("-dailygoal(D,chores)", "dailyenergylevel(D,low)"),
     ("-dailygoal(D,exercising)", "dailyenergylevel(D,low)"),
     ("-dailygoal(D,resting)", "dailyenergylevel(D,high)"),
@@ -94,8 +93,7 @@ GOAL_KNOWLEDGE = [
 ACTION_KNOWLEDGE = [
     ("-dailyaction(D,A)", "daynumber(D), choreactivity(A), dailyaction(C,A), C != D"),
     ("-dailyaction(D,A)", "daynumber(D), activity(A), dailyaction(D,B), A != B"),
-    ("-dailyaction(D+1,A)", "dailyaction(D,A)"),
-    ("-dailyaction(D-1,A)", "dailyaction(D,A)"),
+    ("-dailyaction(E,A)", "dailyaction(D,A), daynumber(E), |D-E| = 1"),
     ("-dailyaction(D,pubquiz)", "dailyenergylevel(D,low)"),
     ("-dailyaction(D,karaoke)", "dailyenergylevel(D,low)"),
     ("-dailyaction(D,dinnerwithfriend)", "dailyfriendavailable(D,false), daynumber(D)"),
@@ -114,13 +112,18 @@ CONTEXT_DEFAULTS = [
     ("dailyfriendavailable(D,false)", "daynumber(D), not dailyfriendavailable(D,true)"),
 ]
 
+
 GOAL_DEFAULTS = [
     (
         "dailygoal(D,G)",
         "daynumber(D), goal(G), not -dailygoal(D,G), achieves(G,A), not -dailyaction(D,A)",
     ),
-    ("", "{ dailygoal(D,chores) : daynumber(D) } != 2"),
-    ("", "{ dailygoal(D,socialising) : daynumber(D) } >= 3"),
+
+    # Soft cap (at least 2 chore days), reified as an atom and ranked first in GOAL_PREFERENCES.
+    ("chorequota_met", "{ dailygoal(D,chores) : daynumber(D) } >= 2"),
+
+    # Soft cap (at most 2 socialising days), reified like the chores quota.
+    ("socialquota_met", "{ dailygoal(D,socialising) : daynumber(D) } <= 2"),
 ]
 
 ACTION_DEFAULTS = [
@@ -149,6 +152,8 @@ OUTPUT_FORMATTING_RULES = [
 CONTEXT_PREFERENCES = ["dailyenergylevel(3,medium)", "dailyenergylevel(7,low)"]
 
 GOAL_PREFERENCES = [
+    "chorequota_met",
+    "socialquota_met",
     "dailygoal(1,socialising)", "dailygoal(2,socialising)", "dailygoal(3,socialising)",
     "dailygoal(4,exercising)", "dailygoal(4,creativity)",
     "dailygoal(7,creativity)", "dailygoal(7,socialising)", "dailygoal(7,resting)", "dailygoal(7,exercising)", "dailygoal(7,chores)",
