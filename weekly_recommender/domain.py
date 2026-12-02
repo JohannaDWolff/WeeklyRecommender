@@ -40,7 +40,7 @@ GOAL_DEFINITIONS = ["goal(socialising;exercising;resting;creativity;chores)"]
 ACTION_DEFINITIONS = [
     "activity(pubquiz;knittingclub;gamenight;karaoke;dinnerwithfriend;swimming;"
     "running;yoga;knittingalone;tv;reading;meditating;painting;journaling;laundry;"
-    "cleankitchen;cleanbathroom;vacuum)",
+    "cleankitchen;cleanbathroom;vacuum;strengthtraining)",
     "socialactivity(pubquiz;knittingclub;gamenight;dinnerwithfriend;karaoke)",
     "exerciseactivity(swimming;running;yoga;strengthtraining)",
     "restingactivity(tv;reading;meditating)",
