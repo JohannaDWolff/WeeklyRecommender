@@ -28,6 +28,7 @@ from engine import (
     InvalidRule,
     PreferenceExplanation,
     ProposedFact,
+    ProposedRule,
     Recommendation,
     RecommenderEngine,
     RemovableFact,
@@ -74,11 +75,15 @@ COLORS = {
     "accent_active": "#1f4fcc",
     "success": "#1f9d55",
     "success_active": "#167a42",
-    "danger": "#d9455f",
-    "danger_active": "#b7334a",
+    "subtle": "#e9ecf3",
 }
 
 FONT_FAMILY = "Helvetica"
+
+# The size every screen starts at (reduced on smaller displays), and the width
+# at which long texts wrap so they fit inside it.
+WINDOW_WIDTH, WINDOW_HEIGHT = 820, 640
+TEXT_WIDTH = 680
 
 PREFERENCE_CATEGORIES = ("context", "goal", "action")
 
@@ -124,10 +129,17 @@ def _configure_style(root: Tk) -> None:
         font=(FONT_FAMILY, 10),
         foreground=COLORS["muted"],
     )
+    # The line grounding a rule's variables ("In this case: D (day) = ..."):
+    # body-sized text, like the rule above it, but grey.
     style.configure(
-        "Warning.TLabel",
+        "Legend.TLabel",
+        font=(FONT_FAMILY, 11),
+        foreground=COLORS["muted"],
+    )
+    style.configure(
+        "Notice.TLabel",
         font=(FONT_FAMILY, 11, "bold"),
-        foreground=COLORS["danger"],
+        foreground=COLORS["text"],
     )
     style.configure(
         "Day.TLabel",
@@ -175,13 +187,18 @@ def _configure_style(root: Tk) -> None:
     style.map("Success.TButton", background=[("active", COLORS["success_active"])])
 
     style.configure(
-        "Danger.TButton",
-        font=(FONT_FAMILY, 11, "bold"),
-        foreground="white",
-        background=COLORS["danger"],
-        borderwidth=0,
+        "Remove.TButton",
+        font=(FONT_FAMILY, 11),
+        foreground=COLORS["text"],
+        background=COLORS["subtle"],
+        borderwidth=1,
     )
-    style.map("Danger.TButton", background=[("active", COLORS["danger_active"])])
+    style.map("Remove.TButton", background=[("active", COLORS["border"])])
+
+    # Variants that wrap long labels, e.g. whole rules on the conflict screen.
+    # They inherit everything else from the style named after "Wrap.".
+    for button_style in ("TButton", "Remove.TButton"):
+        style.configure(f"Wrap.{button_style}", wraplength=TEXT_WIDTH, justify="left")
 
     style.configure(
         "Back.TButton",
@@ -250,8 +267,13 @@ class RowLayout:
     def muted(self, text: str) -> ttk.Label:
         return self.label(text, style="Muted.TLabel")
 
+    def legend(self, text: str) -> ttk.Label:
+        """The values of a rule's variables in the case at hand, as returned
+        by `RecommenderEngine.describe_rule_variables`."""
+        return self.label(f"In this case: {text}", style="Legend.TLabel", pady=(0, 6))
+
     def warning(self, text: str) -> ttk.Label:
-        return self.label(text, style="Warning.TLabel", pady=(0, 6))
+        return self.label(text, style="Notice.TLabel", pady=(0, 6))
 
     def separator(self) -> ttk.Separator:
         widget = ttk.Separator(self.frame, orient="horizontal")
@@ -262,7 +284,7 @@ class RowLayout:
     def label(
         self,
         text: str,
-        wraplength: int = 460,
+        wraplength: int = TEXT_WIDTH,
         style: str = "TLabel",
         pady: tuple[int, int] = (0, 4),
     ) -> ttk.Label:
@@ -282,10 +304,14 @@ class RowLayout:
         return row_frame
 
     def button(
-        self, text: str, command: Callable[[], None] | None = None, style: str = "TButton"
+        self,
+        text: str,
+        command: Callable[[], None] | None = None,
+        style: str = "TButton",
+        pady: tuple[int, int] = (0, 4),
     ) -> ttk.Button:
         widget = ttk.Button(self.frame, text=text, command=command, style=style)
-        widget.grid(column=1, row=self.row, sticky=W, pady=(0, 4))
+        widget.grid(column=1, row=self.row, sticky=W, pady=pady)
         self.row += 1
         return widget
 
@@ -313,7 +339,7 @@ class RowLayout:
 
     def label_var(self, textvariable: StringVar, style: str = "Success.TLabel") -> ttk.Label:
         widget = ttk.Label(
-            self.frame, textvariable=textvariable, style=style, wraplength=460, justify="left"
+            self.frame, textvariable=textvariable, style=style, wraplength=TEXT_WIDTH, justify="left"
         )
         widget.grid(column=1, row=self.row, sticky=(W, E), pady=(6, 0))
         self.row += 1
@@ -433,6 +459,25 @@ class RowLayout:
         self.row += 1
         return inner
 
+    def combobox_pair(
+        self,
+        left: tuple[StringVar, list[str]],
+        right: tuple[StringVar, list[str]],
+        width: int = 24,
+    ) -> tuple[ttk.Combobox, ttk.Combobox]:
+        """Two read-only dropdowns, each (variable, values), side by side."""
+        row_frame = ttk.Frame(self.frame)
+        row_frame.grid(column=1, row=self.row, sticky=W, pady=(0, 4))
+        boxes = []
+        for textvariable, values in (left, right):
+            box = ttk.Combobox(
+                row_frame, width=width, textvariable=textvariable, values=values, state="readonly"
+            )
+            box.pack(side="left", padx=(0, 8))
+            boxes.append(box)
+        self.row += 1
+        return boxes[0], boxes[1]
+
     def combobox(
         self, textvariable: StringVar, values: list[str], width: int = 81, fill: bool = False
     ) -> ttk.Combobox:
@@ -454,7 +499,13 @@ class App:
         self.root.title("Weekly Recommendations")
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(0, weight=1)
-        self.root.minsize(560, 420)
+        # A minimum rather than a fixed size, so the window can still grow.
+        screen_width = self.root.winfo_screenwidth()
+        width = min(WINDOW_WIDTH, screen_width - 40)
+        height = min(WINDOW_HEIGHT, self.root.winfo_screenheight() - 80)
+        self.root.minsize(width, height)
+        # Centred at the top of the screen, so the bottom stays visible.
+        self.root.geometry(f"+{(screen_width - width) // 2}+0")
         _configure_style(self.root)
 
         self.current_frame: ttk.Frame | None = None
@@ -462,7 +513,7 @@ class App:
         self._history: list[tuple[Callable[[], None], EngineState]] = []
         self._current_render: Callable[[], None] | None = None
         self._current_snapshot: EngineState | None = None
-        # Open sections on the "Show rules" / "Show preferences" screens, e.g.
+        # Open sections on the "Edit Rules" / "Edit Preferences" screens, e.g.
         # ("goal",), ("goal", "hard") or ("preferences", "goal").
         self._expanded_sections: set[tuple[str, ...]] = set()
         self._show(lambda: self.show_recommendations(self.engine.recommend()))
@@ -546,26 +597,21 @@ class App:
                 command=lambda rec=rec: self._show(lambda: self.show_explanation(rec)),
             )
 
-        layout.button(
-            "General correction",
-            command=lambda: self._show(self.show_general_correction),
-        )
-        layout.button("Show rules", command=self.open_rules)
-        layout.button("Show preferences", command=self.open_preferences)
+        layout.button("Edit Rules", command=self.open_rules, pady=(16, 4))
+        layout.button("Edit Preferences", command=self.open_preferences)
 
-    # -- Screen 2b: a correction that applies to the whole week -------------
+    # -- Screen 2b: view, remove and add rules ------------------------------
 
-    def show_general_correction(self) -> None:
-        layout = self._new_frame()
-        layout.heading("What general rule would you like to add regarding the whole week?")
+    def _add_rule_form(self, layout: RowLayout) -> None:
+        layout.section("Add rule regarding the whole week")
 
         prerequisites = StringVar()
         consequence = StringVar()
         rule_kind = StringVar(value="hard")
 
-        layout.section("Prerequisites")
+        layout.muted("Prerequisites")
         layout.entry(prerequisites, fill=True)
-        layout.section("Consequence")
+        layout.muted("Consequence")
         layout.entry(consequence, fill=True)
         layout.radio_buttons(rule_kind, [("Hard rule", "hard"), ("Soft rule", "soft")])
         feedback = StringVar()
@@ -576,7 +622,7 @@ class App:
             ),
             style="Accent.TButton",
         )
-        layout.label_var(feedback, style="Warning.TLabel")
+        layout.label_var(feedback, style="Notice.TLabel")
 
     def submit_general_rule(
         self, kind: str, prerequisites: str, consequence: str, feedback: StringVar
@@ -584,8 +630,17 @@ class App:
         add = self.engine.add_default if kind == "soft" else self.engine.add_rule
         try:
             add(prerequisites, consequence)
-        except (InvalidRule, Inconsistent) as error:
+        except InvalidRule as error:
             feedback.set(str(error))
+            return
+        except Inconsistent as error:
+            if error.report is None:
+                feedback.set(str(error))
+                return
+            # Capture into a local: `error` is cleared once this except
+            # block exits, but the lambda may run later (e.g. via Back).
+            report = error.report
+            self._show(lambda: self.show_conflict_report(report))
             return
         self._show(self.show_updated_recommendation)
 
@@ -598,9 +653,9 @@ class App:
     def show_rules(self) -> None:
         layout = self._new_frame()
         layout.heading("Active rules")
-        layout.muted("Expand a section, then click a rule to remove it.")
+        layout.muted("Expand a section, then click a rule to remove it, or add a rule below.")
 
-        area = RowLayout(layout.scroll_area())
+        area = RowLayout(layout.scroll_area(max_height=240))
         for category in ("context", "goal", "action"):
             category_layout = RowLayout(
                 self._section(area, category.capitalize(), (category,))
@@ -616,7 +671,10 @@ class App:
                     kind_layout.button(
                         self._format_rule(rule),
                         command=lambda kind=kind, rule=rule: self.remove_listed_rule(kind, rule),
+                        style="Wrap.TButton",
                     )
+
+        self._add_rule_form(layout)
 
     def _section(self, layout: RowLayout, title: str, key: tuple[str, ...]) -> ttk.Frame:
         """A collapsible section whose open/closed state survives re-renders
@@ -707,12 +765,14 @@ class App:
         mode = StringVar(value="prefer")
         feedback = StringVar()
 
-        category_box = layout.combobox(
-            category, [name.capitalize() for name in PREFERENCE_CATEGORIES], width=24
+        category_box, type_box = layout.combobox_pair(
+            (category, [name.capitalize() for name in PREFERENCE_CATEGORIES]),
+            (fact_type, []),
         )
-        type_box = layout.combobox(fact_type, [], width=24)
-        layout.combobox(day, [name.capitalize() for name in domain.DAY_NAMES.values()], width=24)
-        value_box = layout.combobox(value, [], width=24)
+        _, value_box = layout.combobox_pair(
+            (day, [name.capitalize() for name in domain.DAY_NAMES.values()]),
+            (value, []),
+        )
         layout.radio_buttons(mode, [("Prefer", "prefer"), ("Avoid", "avoid")])
 
         def predicate() -> str:
@@ -749,7 +809,7 @@ class App:
             self.show_preferences()
 
         layout.button("Add", command=add)
-        layout.label_var(feedback, style="Warning.TLabel")
+        layout.label_var(feedback, style="Notice.TLabel")
 
     # -- Screen 3: break a recommendation down into context/goal/action -----
 
@@ -837,11 +897,11 @@ class App:
         layout.button(
             describe_rule(explanation.rule),
             command=lambda: self.remove_rule(explanation.rule),
-            style="Danger.TButton",
+            style="Remove.TButton",
         )
         legend = self.engine.describe_rule_variables(explanation.rule, explanation.fact)
         if legend:
-            layout.muted(legend)
+            layout.legend(legend)
 
         layout.section("and the following prerequisites")
         for prerequisite in explanation.prerequisites:
@@ -985,17 +1045,23 @@ class App:
         per resolution option - removing an existing fact or rule, or
         abandoning the fact that was just proposed. Removing a fact/rule
         then retries adding the proposed fact (see `resolve_conflict`),
-        since clearing the obstacle is the whole point of that button."""
-        layout = self._new_frame()
+        since clearing the obstacle is the whole point of that button. A
+        report can be long, so everything below Back scrolls."""
+        frame_layout = self._new_frame()
+        # Leaves room on screen for the Back button, window frame and taskbar.
+        max_height = int(self.root.winfo_screenheight() * 0.72)
+        layout = RowLayout(frame_layout.scroll_area(max_height=max_height))
         self._show_conflict_message(layout, report.message)
         layout.label("")
         layout.muted("Click one to remove it and resolve the conflict:")
-        proposed = next(o for o in report.options if isinstance(o, ProposedFact))
+        proposed = next(
+            o for o in report.options if isinstance(o, (ProposedFact, ProposedRule))
+        )
         for option in report.options:
             layout.button(
                 self._conflict_option_label(option),
                 command=lambda option=option: self.resolve_conflict(option, proposed),
-                style=self._conflict_option_style(option),
+                style=f"Wrap.{self._conflict_option_style(option)}",
             )
 
     @staticmethod
@@ -1006,7 +1072,7 @@ class App:
         elsewhere, instead of blending into the surrounding explanation."""
         for line in message.split("\n"):
             if line.startswith("        "):
-                layout.muted(line.strip())
+                layout.legend(line.strip())
             else:
                 layout.label(line, pady=(0, 2))
 
@@ -1014,6 +1080,8 @@ class App:
     def _conflict_option_label(option: ConflictOption) -> str:
         if isinstance(option, ProposedFact):
             return f"Don't add: {verbalize_atom(option.fact)}"
+        if isinstance(option, ProposedRule):
+            return f"Don't add rule: {describe_rule(option.rule)}"
         if isinstance(option, RemovableFact):
             return f"Remove fact: {verbalize_atom(option.fact)}"
         if isinstance(option, RemovableRule):
@@ -1022,10 +1090,14 @@ class App:
 
     @staticmethod
     def _conflict_option_style(option: ConflictOption) -> str:
-        return "TButton" if isinstance(option, ProposedFact) else "Danger.TButton"
+        return (
+            "TButton" if isinstance(option, (ProposedFact, ProposedRule)) else "Remove.TButton"
+        )
 
-    def resolve_conflict(self, option: ConflictOption, proposed: ProposedFact) -> None:
-        if isinstance(option, ProposedFact):
+    def resolve_conflict(
+        self, option: ConflictOption, proposed: ProposedFact | ProposedRule
+    ) -> None:
+        if isinstance(option, (ProposedFact, ProposedRule)):
             # The user chose not to add it after all - nothing to remove.
             self._show(self.show_updated_recommendation)
             return
@@ -1042,7 +1114,10 @@ class App:
         # conflict remains (e.g. more than one culprit existed), show that
         # new report instead of pretending it's resolved.
         try:
-            self.engine.add_fact(proposed.category, proposed.fact)
+            if isinstance(proposed, ProposedRule):
+                self.engine.add_rule(proposed.prerequisites, proposed.consequence)
+            else:
+                self.engine.add_fact(proposed.category, proposed.fact)
         except Inconsistent as error:
             if error.report is not None:
                 # Capture into a local: `error` is cleared once this except

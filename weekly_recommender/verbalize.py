@@ -312,7 +312,7 @@ def verbalize_preferences(prefs):
 
 # ------------------------------------------------- safe helpers for the GUI
 # These never raise: anything the parser can't handle (e.g. an unusual rule
-# typed on the "General correction" screen) is shown as-is instead.
+# typed on the "Edit Rules" screen) is shown as-is instead.
 _PARSE_ERRORS = (ValueError, KeyError, IndexError)
 
 
